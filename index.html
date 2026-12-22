@@ -2050,7 +2050,7 @@ function cfgFixedPayMap(ym){
   }catch(e){}
   return out;
 }
-function cardPerfPendingFixed(ym, cards, fixItems){
+function cardPerfPendingFixed(ym, cards, fixItems, rawAmt){
   const prev = (()=>{ const y=+String(ym).slice(0,4), m=+String(ym).slice(5,7);
     const d=new Date(y, m-2, 1); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); })();
   const last = {};
@@ -2060,7 +2060,10 @@ function cardPerfPendingFixed(ym, cards, fixItems){
     if(cards.indexOf(t.account)<0) return;
     if(!isFixedTx(t)) return;
     const name = String(t.category||t.sub||'').trim() || txCatKey(t);
-    last[name] = (last[name]||0) + ((typeof cardPerfAmount==='function') ? cardPerfAmount(t) : (Number(t.amount)||0));
+    // [v57] rawAmt=true면 실적(할인·미인정 가감) 대신 실제 결제액을 쓴다.
+    //   현금흐름의 카드값은 '실적'이 아니라 '통장에서 빠질 돈'이라 가감 전 금액이 맞다.
+    const _amt = rawAmt ? (Number(t.amount)||0) : ((typeof cardPerfAmount==='function') ? cardPerfAmount(t) : (Number(t.amount)||0));
+    last[name] = (last[name]||0) + _amt;
   });
   // [v43] 전기·가스처럼 매달 금액이 달라지는 건 지난달 값이 어림값일 뿐이다.
   //   현금흐름 › 고정지출에 금액을 적어뒀으면 그 숫자를 우선 쓴다. 거기서 고치면 여기 바로 반영된다.
@@ -11521,7 +11524,8 @@ function findPaidInfo(e, skipManual){
   };
   if(e.isCard){
     // 발급사 카드에 대한 카드납부(이동)가 그 달에 있으면 결제된 것으로 간주
-    const issuer = e.name.replace('카드 결제','').replace('(추정)','').trim();
+    // [v57] 이름에 '(추산)'·'(추정)' 꼬리표가 붙어도 안 깨지게, 이벤트에 담아둔 issuer를 먼저 쓴다.
+    const issuer = e.issuer || e.name.replace('카드 결제','').replace('(추정)','').replace('(추산)','').trim();
     const matches = txs.filter(t=>{
       if(t.type!=='이동') return false;
       if(String(t.date).slice(0,7)!==em || !done(t)) return false;
@@ -11563,6 +11567,59 @@ function issuerUsageForMonth(year, monthIdx){
     u[g]=(u[g]||0)+(Number(t.amount)||0);
   });
   return u;
+}
+
+// [v57] 발급사에 속한 카드 '계좌 키' 목록. 고정비 예상치(cardPerfPendingFixed)는
+//   계좌 키 단위로 매칭하므로, 발급사 이름만으로는 못 쓴다.
+function issuerCardsOf(issuer){
+  const out = [];
+  const add = k => { if(k && out.indexOf(k)<0) out.push(k); };
+  try{
+    ((typeof CFG!=='undefined' && CFG && CFG.accounts) || []).forEach(a=>{
+      if(a && a.group==='debt' && a.key && cardIssuer(a.key)===issuer) add(a.key);
+    });
+  }catch(e){}
+  // 설정에 안 올라왔는데 내역에만 있는 카드까지 줍는다 (안 그러면 그 카드 고정비가 통째로 빠진다)
+  (STATE.transactions||[]).forEach(t=>{
+    const acc = (t && t.account) || '';
+    if(!acc || out.indexOf(acc)>=0) return;
+    if(!GRP_DEBT.some(c=>acc.indexOf(c)>=0)) return;
+    if(cardIssuer(acc)===issuer) add(acc);
+  });
+  return out;
+}
+
+// [v57] 카드 결제 추산 = "그 달에 지금까지 기록된 결제액 + 아직 안 빠진 고정비 예상".
+//   사용월이 아직 진행 중이면 이미 쓴 금액만으로는 실제 청구액보다 한참 적게 잡힌다.
+//   그래서 그 달에 나갈 예정인데 아직 기록이 없는 고정비(보험·통신비 등)를 더해 추산한다.
+//   중복 방지: 이미 기록된 고정비는 usedFix에 담아 넘기고, cardPerfPendingFixed가
+//   그 항목을 '예정'이 아니라 '이미 나감(settled)'으로 분류해 빼므로 두 번 더해지지 않는다.
+let CARD_BILL_EST_CACHE = {};
+function cardBillEstimate(issuer, year, monthIdx){
+  const ym = year+'-'+String(monthIdx+1).padStart(2,'0');
+  const ck = issuer+'|'+ym+'|'+((STATE.transactions||[]).length);
+  if(CARD_BILL_EST_CACHE[ck]) return CARD_BILL_EST_CACHE[ck];
+  const actual = (issuerUsageForMonth(year, monthIdx)[issuer])||0;
+  const cards = issuerCardsOf(issuer);
+  let res = { actual, pendSum:0, pending:[], total:actual, cards };
+  if(cards.length){
+    // 그 달에 이 카드들로 '이미 기록된' 고정비 — 이름이 겹치면 예정에서 빠진다
+    const usedFix = {};
+    (STATE.transactions||[]).forEach(t=>{
+      if(!t || t.type!=='지출') return;
+      if(String(t.date).slice(0,7)!==ym) return;
+      if(cards.indexOf(t.account)<0) return;
+      if(typeof isFixedTx!=='function' || !isFixedTx(t)) return;
+      const name = String(t.category||t.sub||'').trim() || (typeof txCatKey==='function' ? txCatKey(t) : '');
+      if(name) usedFix[name] = (usedFix[name]||0) + Math.abs(Number(t.amount)||0);
+    });
+    let pending = [];
+    try{ pending = cardPerfPendingFixed(ym, cards, usedFix, true) || []; }catch(e){ pending = []; }
+    const pendSum = pending.reduce((s,p)=>s+Math.abs(Number(p.amount)||0), 0);
+    res = { actual, pendSum, pending, total: actual + pendSum, cards };
+  }
+  CARD_BILL_EST_CACHE[ck] = res;
+  return res;
 }
 
 function buildCashEvents(plan, offset){
@@ -11616,8 +11673,23 @@ function buildCashEvents(plan, offset){
       const eff=Math.min(Number(payDay)||14, monLast);
       if(eff===dd){
         const prev=new Date(cur.getFullYear(), cur.getMonth()-1, 1);
+        const usageYm = prev.getFullYear()+'-'+String(prev.getMonth()+1).padStart(2,'0');
+        const nowYm = realToday.getFullYear()+'-'+String(realToday.getMonth()+1).padStart(2,'0');
         let bill=(issuerUsageForMonth(prev.getFullYear(), prev.getMonth())[issuer])||0;
-        let isEstimate=false;
+        let isEstimate=false;    // 지난달 총액으로 통째 어림잡은 값
+        let isProjected=false;   // 지금까지 결제액 + 예정 고정비로 추산한 값
+        let paidPart=0, pendSum=0, pendList=[];
+        // [v57] 사용월이 아직 진행 중(=이번 달)이면 '지금까지 결제액 + 아직 안 빠진 고정비'로 추산한다.
+        //   · 사용월이 이미 끝난 달이면 기록된 금액이 곧 청구액이라 더하지 않는다(이중 계상 방지).
+        //   · 미래 사용월은 기록 자체가 없어서, 아래 '지난달 총액' 어림이 더 가깝다.
+        if(usageYm === nowYm){
+          const ce = cardBillEstimate(issuer, prev.getFullYear(), prev.getMonth());
+          if(ce.total > 0){
+            paidPart = ce.actual; pendSum = ce.pendSum; pendList = ce.pending;
+            bill = ce.total;
+            isProjected = pendSum > 0;
+          }
+        }
         // 이번 주기에 아직 실사용액이 0원이면(카드를 아직 안 썼거나 미래 주기) 저번달 실적으로 추정
         if(bill===0){
           const prev2=new Date(prev.getFullYear(), prev.getMonth()-1, 1);
@@ -11629,8 +11701,8 @@ function buildCashEvents(plan, offset){
         const ckey = cym+'|card:'+issuer;
         const mo = (plan.manual||{})[ckey];
         let manualAmt = false;
-        if(mo && mo.amount!=null){ bill = Number(mo.amount)||0; isEstimate = false; manualAmt = true; }
-        events.push({date:new Date(cur), name:issuer+'카드 결제'+(isEstimate?' (추정)':''), amount:bill, source:'bank', isCard:true, isEstimate, ym:cym, key:ckey, cs:cycleStart, ce:viewEnd, manualAmt});
+        if(mo && mo.amount!=null){ bill = Number(mo.amount)||0; isEstimate = false; isProjected = false; paidPart = 0; pendSum = 0; pendList = []; manualAmt = true; }
+        events.push({date:new Date(cur), name:issuer+'카드 결제'+(isProjected?' (추산)':(isEstimate?' (추정)':'')), amount:bill, source:'bank', isCard:true, isEstimate, isProjected, issuer, usageYm, paidPart, pendSum, pendList, ym:cym, key:ckey, cs:cycleStart, ce:viewEnd, manualAmt});
       }
     });
     cur.setDate(cur.getDate()+1);
@@ -11657,6 +11729,7 @@ function renderCashPlan(){
   const plan = CASH_PLAN;
   const pdEl=document.getElementById('cash-payday-lbl'); if(pdEl) pdEl.value=plan.payday || Number(CFG.settings && CFG.settings['급여일']) || 25;
 
+  CARD_BILL_EST_CACHE = {};   // [v57] 렌더할 때마다 카드 추산 캐시를 비운다 (내역이 바뀌었을 수 있으므로)
   const {events, payday, today, viewEnd, cycleStart} = buildCashEvents(plan, CASH_CYCLE_OFFSET);
   const cycleLblEl = document.getElementById('cash-cycle-lbl');
   if(cycleLblEl) cycleLblEl.textContent = CASH_CYCLE_OFFSET===0 ? '이번 주기' : (CASH_CYCLE_OFFSET<0?'지난 ':'')+(cycleStart.getMonth()+1)+'월 '+cycleStart.getDate()+'일~';
@@ -11845,6 +11918,10 @@ function renderCashPlan(){
           const esc = x => String(x==null?'':x).replace(/[&<>]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
           const hint = (paid && !paidInfo.manual && paidInfo.list && paidInfo.list.length)
             ? `<div style="margin:-2px 0 4px 26px;font-size:10px;color:var(--txt3);line-height:1.5">↳ ${paidInfo.list.slice(0,4).map(t=>String(t.date).slice(5,10).replace('-','/')+' '+esc(t.sub||t.category||'내역')+' '+won(t.amount)).join(' · ')}${paidInfo.count>4?' 외 '+(paidInfo.count-4)+'건':''} 내역으로 완료 처리됨 · 아니면 ☑를 눌러 해제</div>` : '';
+          // [v57] 추산 카드값은 근거를 한 줄로 펼친다 — 어디서 나온 숫자인지 모르면 못 믿는다.
+          const cardHint = (!paid && e.isCard && e.isProjected)
+            ? `<div style="margin:-2px 0 4px 26px;font-size:10px;color:var(--txt3);line-height:1.5">\u21b3 ${e.usageYm?Number(e.usageYm.slice(5))+'월 ':''}지금까지 결제 ${won(e.paidPart||0)} + 아직 안 빠진 고정비 ${(e.pendList||[]).length}건 ${won(e.pendSum||0)}${(e.pendList||[]).length?' ('+e.pendList.slice(0,3).map(p=>esc(p.name)).join(' · ')+(e.pendList.length>3?' 외 '+(e.pendList.length-3)+'건':'')+')':''}</div>`
+            : '';
           const nameStyle = paid ? 'color:var(--txt3);text-decoration:line-through' : (e.source!=='bank'?'color:var(--txt3)':'color:var(--txt)');
           const amtHtml = paid
             ? (paidInfo.manual
@@ -11863,7 +11940,7 @@ function renderCashPlan(){
           return `<div style="display:flex;align-items:center;gap:8px;font-size:clamp(12px,3.6vw,14px);padding:4px 0">
             ${icon}
             <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${nameStyle}">${e.name}${tag}${acctTag}${doneTag}${manualTag}${pendingTag}${ovTag}${cardEditedTag}</span>
-            <span style="font-weight:600;flex:none;white-space:nowrap">${amtHtml}</span>${editIcon}</div>${hint}`;
+            <span style="font-weight:600;flex:none;white-space:nowrap">${amtHtml}</span>${editIcon}</div>${hint}${cardHint}`;
         }).join('');
         if(!shown.length && !payRow) return '';
         return `<div style="margin-bottom:14px;padding:12px 14px;border-radius:14px;background:${isPay?'var(--green-bg)':'var(--card2)'};${isAfter?'opacity:0.6;':''}${(isPast && !dayPending)?'opacity:0.75;':''}${(isPast && dayPending)?'box-shadow:inset 3px 0 0 var(--warning);':''}">
