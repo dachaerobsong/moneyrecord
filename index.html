@@ -1796,6 +1796,19 @@ function txNoPerf(t){
     return cfgIsNoPerf(c, String(t.category||t.sub||'').trim());
   }catch(e){ return false; }
 }
+// [v58] 소분류 이름만으로 '실적 미인정' 여부를 본다 (거래가 아직 없는 '예정' 고정비용).
+//   거래가 있으면 txNoPerf가 걸러주지만, 예정 고정비는 거래가 없어서 이름으로 찾아야 한다.
+function fixedNameNoPerf(name){
+  try{
+    const key = stripSp(name);
+    const cats = (typeof CFG!=='undefined' && CFG && CFG.categories && CFG.categories['지출']) || [];
+    for(const c of cats){
+      const sn = (c.subs||[]).find(s=>stripSp(s)===key);
+      if(sn) return !!cfgIsNoPerf(c, sn);
+    }
+  }catch(e){}
+  return false;
+}
 // ── 카드사별 실적 산정 규칙 ──
 // 카드사마다 실적으로 인정하는 범위가 다르다. 예:
 //   신한  — 할인받은 금액도 실적에 포함 → 결제액에 할인을 더해 정가로 되돌린다
@@ -1985,7 +1998,8 @@ function cardPaidManualToggle(card, ym){
 function cardPerfBreakdown(txList, cards){
   const rows = txList.filter(t=>cards.indexOf(t.account)>=0);
   const cat = {}; let fixed=0, vari=0;
-  const fixItems = {};   // 고정비 항목별 실제 지출
+  const fixItems = {};   // 고정비 항목별 실제 지출(실적 기준)
+  const fixItemsRaw = {};   // [v59] 같은 항목의 결제액(원금액) — 실적과 다를 때 나란히 보여준다
   rows.forEach(t=>{
     const amt = (typeof cardPerfAmount==='function') ? cardPerfAmount(t) : (Number(t.amount)||0);
     const k = txCatKey(t);
@@ -1994,9 +2008,10 @@ function cardPerfBreakdown(txList, cards){
       fixed += amt;
       const name = String(t.category||t.sub||'').trim() || k;
       fixItems[name] = (fixItems[name]||0) + amt;
+      fixItemsRaw[name] = (fixItemsRaw[name]||0) + Math.abs(Number(t.amount)||0);
     } else vari += amt;
   });
-  return { cat, fixed, vari, fixItems };
+  return { cat, fixed, vari, fixItems, fixItemsRaw };
 }
 
 // [v52] 예정 고정비 금액을 직접 고쳐 쓸 수 있게 하는 수동 보정값.
@@ -2078,6 +2093,10 @@ function cardPerfPendingFixed(ym, cards, fixItems, rawAmt){
   const pending = [], settled = [];
   const eff = cfgFixedPayMap(String(ym).slice(0,7));
   Object.keys(last).forEach(name=>{
+    // [v58] 실적 미인정(통신비·세금 등)으로 설정한 항목은 '실적 예정'에 넣지 않는다.
+    //   지난달 결제액은 cardPerfAmount가 0으로 깎는데, 그 0 때문에 현금흐름/설정의 지정 금액이
+    //   대신 올라와서 미인정 항목이 실적 예정으로 되살아나던 문제를 막는다. (현금흐름=rawAmt는 그대로)
+    if(!rawAmt && fixedNameNoPerf(name)) return;
     // 설정에서 이 달엔 다른 카드로 옮겼거나 적용기간이 끝난 항목은 이 카드의 '예정'에서 뺀다
     const e0 = eff[stripSp(name)];
     if(e0 && fixItems[name] === undefined && (!e0.active || (e0.acct && cards.indexOf(e0.acct)<0))) return;
@@ -2103,6 +2122,7 @@ function cardPerfPendingFixed(ym, cards, fixItems, rawAmt){
   Object.keys(eff).forEach(k=>{
     const e = eff[k];
     if(!e.fixed || !e.active || !e.acct || cards.indexOf(e.acct)<0) return;
+    if(!rawAmt && fixedNameNoPerf(e.name)) return;   // [v58] 실적 미인정 항목은 실적 예정에서 제외
     if(Object.keys(last).some(n=>stripSp(n)===k)) return;                       // 위에서 이미 처리됨
     if(Object.keys(fixItems||{}).some(n=>stripSp(n)===k)) return;               // 이미 이 카드로 나감
     const ov = cardPendOverrideGet(e.name);
@@ -2279,7 +2299,11 @@ function cardDetailRows(g, useObj, budObj, catByCard){
                  && (typeof isRemovedTx!=='function' || !isRemovedTx(t)) && t.account===c);
     const bd = cardPerfBreakdown(tx, [c]);
     const pend = cardPerfPendingFixed(CARD_MONTH, [c], bd.fixItems);
-    fixByCard[c] = { bd, pend, settled: pend.settled || [] };
+    // [v59] 결제 기준 예정액 — 실적 미인정·실적제외 카드라도 '통장에서 빠질 돈'은 있으므로
+    //   이 목록을 기준으로 줄을 그리고, 실적 금액은 옆 열에 따로 붙인다.
+    let pendRaw = [];
+    try{ pendRaw = cardPerfPendingFixed(CARD_MONTH, [c], bd.fixItems, true) || []; }catch(e){ pendRaw = []; }
+    fixByCard[c] = { bd, pend, pendRaw, settled: pend.settled || [] };
   });
 
   let tUsed=0, tPerf=0, tFixed=0, tPend=0, tGap=0;
@@ -2308,19 +2332,22 @@ function cardDetailRows(g, useObj, budObj, catByCard){
 
     // [v50] 고정비 항목도 표의 열에 맞춰 찍는다 — 금액이 실적 열 아래 세로로 정렬돼
     //   위 실적 숫자와 바로 비교된다.
-    const fixRow = (label, amt, extra) => `
+    // [v59] 결제액과 실적 반영액이 다른 경우(실적 미인정·할인·실적제외 카드)가 있어
+    //   한 열에만 찍으면 어느 쪽 숫자인지 알 수 없었다. 두 열에 각각 찍는다.
+    const fixCell = (v, blue) => `<td style="padding:2px 4px;text-align:right;font-size:10.5px;color:${v>0?(blue?'var(--blue)':'var(--txt3)'):'#C9CDD2'};font-variant-numeric:tabular-nums">${v>0?won(v):'—'}</td>`;
+    const fixRow = (label, pay, perf, extra) => `
       <tr>
         <td style="padding:2px 4px 2px 18px;font-size:10.5px;color:var(--txt3);overflow:hidden;text-overflow:ellipsis">${label}${extra||''}</td>
-        <td></td>
-        <td style="padding:2px 4px;text-align:right;font-size:10.5px;color:var(--txt3);font-variant-numeric:tabular-nums">${won(amt)}</td>
+        ${fixCell(pay, false)}
+        ${fixCell(perf, false)}
         <td></td>
       </tr>`;
     // [v52] '예정' 항목은 자동 예상치일 뿐이라 실제와 다를 수 있다 — 탭해서 직접 고칠 수 있게 한다.
-    const fixRowEdit = (label, amt, extra, name) => `
+    const fixRowEdit = (label, pay, perf, extra, name) => `
       <tr onclick="event.stopPropagation();cardPendOverrideEdit('${jq(name)}')" style="cursor:pointer">
         <td style="padding:2px 4px 2px 18px;font-size:10.5px;color:var(--txt3);overflow:hidden;text-overflow:ellipsis">${label}${extra||''}</td>
-        <td></td>
-        <td style="padding:2px 4px;text-align:right;font-size:10.5px;color:var(--blue);font-variant-numeric:tabular-nums;text-decoration:underline dotted;text-underline-offset:2px">${won(amt)} ✎</td>
+        <td style="padding:2px 4px;text-align:right;font-size:10.5px;color:var(--blue);font-variant-numeric:tabular-nums;text-decoration:underline dotted;text-underline-offset:2px">${pay>0?won(pay)+' ✎':'—'}</td>
+        ${fixCell(perf, false)}
         <td></td>
       </tr>`;
     const fixLines = [];
@@ -2328,11 +2355,21 @@ function cardDetailRows(g, useObj, budObj, catByCard){
       const st = F.settled.find(x=>x.name===n);
       const tag = (st && Math.abs(st.diff)>=1000)
         ? ` <span style="color:${st.diff>0?'var(--blue)':'var(--warning)'}">${st.src==='last'?'전월':st.src==='override'?'직접입력':'설정'} ${won(st.expect)} → ${won(st.actual)} (${st.diff>0?'−':'+'}${won(Math.abs(st.diff))})</span>` : '';
-      fixLines.push(fixRow('✓ ' + n, v, tag));
+      fixLines.push(fixRow('✓ ' + n, (F.bd.fixItemsRaw||{})[n]||0, v, tag));
     });
-    F.pend.forEach(x=>{
+    // [v59] 예정 줄 — 결제 기준 목록(pendRaw)으로 줄을 그리고 실적 금액을 옆에 붙인다.
+    //   실적 미인정 항목은 pend에 없어서 줄 자체가 사라졌는데, 통장에서는 나가는 돈이라
+    //   '결제 ○○○ / 실적 —'으로 보여야 맞다. 실적 제외 카드도 실적 열을 비운다.
+    const perfByName = {};
+    F.pend.forEach(p=>{ perfByName[stripSp(p.name)] = p.amount; });
+    const pendList = (F.pendRaw||[]).map(p=>({ name:p.name, src:p.src, pay:p.amount }));
+    const pendSeen = {};
+    pendList.forEach(x=>{ pendSeen[stripSp(x.name)] = 1; });
+    F.pend.forEach(p=>{ if(!pendSeen[stripSp(p.name)]) pendList.push({ name:p.name, src:p.src, pay:0 }); });
+    pendList.forEach(x=>{
       const srcTxt = x.src==='override' ? ' · 직접 수정' : (x.src==='plan' ? ' · 지정' : '');
-      fixLines.push(fixRowEdit('· ' + n_esc(x.name), x.amount, ` <span style="color:var(--txt3)">예정${srcTxt}</span>`, x.name));
+      const perfAmt = off ? 0 : (perfByName[stripSp(x.name)]||0);
+      fixLines.push(fixRowEdit('· ' + n_esc(x.name), x.pay, perfAmt, ` <span style="color:var(--txt3)">예정${srcTxt}</span>`, x.name));
     });
 
     return `
